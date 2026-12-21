@@ -135,7 +135,20 @@ func (e *Redis) Consume(jobs map[string]job.Job, groups map[string]string) error
 		servers = append(servers, asynq.NewServer(e.Connection, e.config(jobs, server)))
 	}
 
-	return serve(servers, handler)
+	return serve(servers, Registered(handler, jobs))
+}
+
+// Registered hands each task to handler, but a task of a type no job is
+// registered for fails at once, without retries: retrying it cannot find
+// a job either.
+func Registered(handler asynq.Handler, jobs map[string]job.Job) asynq.Handler {
+	return asynq.HandlerFunc(func(ctx context.Context, task *asynq.Task) error {
+		if _, ok := jobs[task.Type()]; !ok {
+			return fmt.Errorf("%w: no job is registered for task %s", asynq.SkipRetry, task.Type())
+		}
+
+		return handler.ProcessTask(ctx, task)
+	})
 }
 
 // serve runs the servers until SIGTERM or SIGINT, then shuts them down.
@@ -196,56 +209,73 @@ func (e *Redis) config(jobs map[string]job.Job, server Server) asynq.Config {
 
 			return true
 		},
-		ErrorHandler: asynq.ErrorHandlerFunc(func(ctx context.Context, task *asynq.Task, taskErr error) {
-			// A revoked task is one the job or its debounce chose to drop.
-			// asynq hands it here all the same, but it is not retried and did
-			// not fail: on its last attempt it would otherwise be failed.
-			if errors.Is(taskErr, asynq.RevokeTask) {
-				return
-			}
-
-			retried, _ := asynq.GetRetryCount(ctx)
-			maxRetry, _ := asynq.GetMaxRetry(ctx)
-
-			// A release is the job asking to run later, not a fault. Only a
-			// counted one that used up the last attempt goes on to fail.
-			if release, ok := job.AsRelease(taskErr); ok && (release.Silent || retried < maxRetry) {
-				log.Debug().Ctx(ctx).Str("task", task.Type()).Msgf("[queueing] Task %s released for %s", task.Type(), release.Delay)
-
-				return
-			}
-
-			// What a job does about its failure is work of its own, outside the
-			// span of the run that failed.
-			ctx, finish := otel.Instance().StartJob(otel.Dispatched(ctx, task.Headers()), task.Type()+" failed")
-			defer finish(nil)
-
-			constructed, err := jobs[task.Type()].Construct(task.Payload())
-			if err != nil {
-				log.Error().Ctx(ctx).Err(err).Msgf("[queueing] Failed to construct job %s: %v", task.Type(), err)
-				return
-			}
-
-			if jobWithHydration, ok := constructed.(job.JobWithHydration); ok {
-				if err := jobWithHydration.Hydrate(ctx); err != nil {
-					log.Error().Ctx(ctx).Err(err).Msgf("[queueing] Failed to hydrate job %s: %v", task.Type(), err)
-					return
-				}
-			}
-
-			if jobWithFailing, ok := constructed.(job.JobWithFailure); ok {
-				jobWithFailing.Failure(ctx, taskErr)
-			}
-
-			if retried >= maxRetry {
-				log.Error().Ctx(ctx).Err(taskErr).Msgf("[queueing] Task %s failed after %d retries, calling failed", task.Type(), retried)
-
-				constructed.Failed(ctx, taskErr)
-			} else {
-				log.Warn().Ctx(ctx).Err(taskErr).Msgf("[queueing] Task %s failed on attempt %d/%d, will retry", task.Type(), retried, maxRetry)
-			}
-		}),
+		ErrorHandler: FailureHandler(jobs),
 	}
+}
+
+// FailureHandler is what a worker does when a task fails: a revoked task
+// and a release are not failures, and a job is told of its failure and,
+// once its retries are used up, that it failed. A task of a type no job is
+// registered for is logged and left alone.
+func FailureHandler(jobs map[string]job.Job) asynq.ErrorHandler {
+	return asynq.ErrorHandlerFunc(func(ctx context.Context, task *asynq.Task, taskErr error) {
+		// A revoked task is one the job or its debounce chose to drop.
+		// asynq hands it here all the same, but it is not retried and did
+		// not fail: on its last attempt it would otherwise be failed.
+		if errors.Is(taskErr, asynq.RevokeTask) {
+			return
+		}
+
+		retried, _ := asynq.GetRetryCount(ctx)
+		maxRetry, _ := asynq.GetMaxRetry(ctx)
+
+		// A release is the job asking to run later, not a fault. Only a
+		// counted one that used up the last attempt goes on to fail.
+		if release, ok := job.AsRelease(taskErr); ok && (release.Silent || retried < maxRetry) {
+			log.Debug().Ctx(ctx).Str("task", task.Type()).Msgf("[queueing] Task %s released for %s", task.Type(), release.Delay)
+
+			return
+		}
+
+		// What a job does about its failure is work of its own, outside the
+		// span of the run that failed.
+		ctx, finish := otel.Instance().StartJob(otel.Dispatched(ctx, task.Headers()), task.Type()+" failed")
+		defer finish(nil)
+
+		registered, ok := jobs[task.Type()]
+		if !ok {
+			// A task no job here is registered for (one renamed or removed
+			// since it was queued): there is nothing to construct or tell.
+			log.Error().Ctx(ctx).Err(taskErr).Str("task", task.Type()).Msgf("[queueing] Task %s failed and no job is registered for it", task.Type())
+
+			return
+		}
+
+		constructed, err := registered.Construct(task.Payload())
+		if err != nil {
+			log.Error().Ctx(ctx).Err(err).Msgf("[queueing] Failed to construct job %s: %v", task.Type(), err)
+			return
+		}
+
+		if jobWithHydration, ok := constructed.(job.JobWithHydration); ok {
+			if err := jobWithHydration.Hydrate(ctx); err != nil {
+				log.Error().Ctx(ctx).Err(err).Msgf("[queueing] Failed to hydrate job %s: %v", task.Type(), err)
+				return
+			}
+		}
+
+		if jobWithFailing, ok := constructed.(job.JobWithFailure); ok {
+			jobWithFailing.Failure(ctx, taskErr)
+		}
+
+		if retried >= maxRetry {
+			log.Error().Ctx(ctx).Err(taskErr).Msgf("[queueing] Task %s failed after %d retries, calling failed", task.Type(), retried)
+
+			constructed.Failed(ctx, taskErr)
+		} else {
+			log.Warn().Ctx(ctx).Err(taskErr).Msgf("[queueing] Task %s failed on attempt %d/%d, will retry", task.Type(), retried, maxRetry)
+		}
+	})
 }
 
 type RedisClient struct {
