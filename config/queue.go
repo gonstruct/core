@@ -27,8 +27,14 @@ type Queue struct {
 	Concurrency   int
 	CheckInterval time.Duration // 0 uses asynq's default of 1s
 	// Groups gives each engine.Group its own workers, by group name.
-	Groups      map[string]QueueGroup
-	Connections struct {
+	Groups map[string]QueueGroup
+	// ShutdownTimeout is how long a stopping worker lets the jobs it runs
+	// finish before it hands them back to the queue. 0 uses asynq's
+	// default of 8s. Keep it under the time the worker is given to stop
+	// (a container's stop grace period): a worker killed sooner leaves its
+	// jobs to fail as "asynq: task lease expired".
+	ShutdownTimeout time.Duration
+	Connections     struct {
 		Redis RedisQueueConnection
 	}
 }

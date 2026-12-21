@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -154,12 +155,8 @@ func Registered(handler asynq.Handler, jobs map[string]job.Job) asynq.Handler {
 // serve runs the servers until SIGTERM or SIGINT, then shuts them down.
 // SIGTSTP stops them taking new jobs. This mirrors asynq's Server.Run.
 func serve(servers []*asynq.Server, handler asynq.Handler) error {
-	started := make([]*asynq.Server, 0, len(servers))
-	defer func() {
-		for _, server := range started {
-			server.Shutdown()
-		}
-	}()
+	started := make([]Stoppable, 0, len(servers))
+	defer func() { Shutdown(started) }()
 	for _, server := range servers {
 		if err := server.Start(handler); err != nil {
 			return err
@@ -182,11 +179,36 @@ func serve(servers []*asynq.Server, handler asynq.Handler) error {
 	return nil
 }
 
+// Stoppable is what Shutdown needs of a server: an *asynq.Server.
+type Stoppable interface {
+	Stop()
+	Shutdown()
+}
+
+// Shutdown stops every server taking new jobs first, then shuts them all
+// down at once. Each gives the jobs it runs up to its ShutdownTimeout to
+// finish and hands the rest back to the queue. One after another, a worker
+// with a group took that timeout once per server, and kept taking new jobs
+// on the servers still waiting their turn: a container stopped in between
+// left those jobs to fail as "asynq: task lease expired".
+func Shutdown(servers []Stoppable) {
+	for _, server := range servers {
+		server.Stop()
+	}
+
+	var wg sync.WaitGroup
+	for _, server := range servers {
+		wg.Go(server.Shutdown)
+	}
+	wg.Wait()
+}
+
 func (e *Redis) config(jobs map[string]job.Job, server Server) asynq.Config {
 	return asynq.Config{
 		Concurrency:       server.Concurrency,
 		TaskCheckInterval: server.CheckInterval,
 		Queues:            server.Queues,
+		ShutdownTimeout:   e.Config.ShutdownTimeout,
 		RetryDelayFunc: func(retries int, err error, task *asynq.Task) time.Duration {
 			if release, ok := job.AsRelease(err); ok {
 				return release.Delay
